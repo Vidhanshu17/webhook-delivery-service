@@ -1,0 +1,105 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: webhook_postgres
+    environment:
+      POSTGRES_USER: webhook
+      POSTGRES_PASSWORD: webhook
+      POSTGRES_DB: webhooks
+    ports:
+      - "55432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U webhook -d webhooks"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: webhook_redis
+    command: redis-server --appendonly yes
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    container_name: webhook_api
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4"
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql+psycopg2://webhook:webhook@postgres:5432/webhooks
+      REDIS_URL: redis://redis:6379/0
+      ALLOW_PRIVATE_IPS: "true"
+      DEFAULT_MAX_ATTEMPTS: "5"
+      BACKOFF_BASE_SECONDS: "5"
+      BACKOFF_MAX_SECONDS: "300"
+      HTTP_TIMEOUT_SECONDS: "10.0"
+      STALE_PENDING_SECONDS: "60"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    build: .
+    container_name: webhook_worker
+    command: celery -A app.workers.celery_app worker --concurrency=8 --loglevel=info
+    environment:
+      DATABASE_URL: postgresql+psycopg2://webhook:webhook@postgres:5432/webhooks
+      REDIS_URL: redis://redis:6379/0
+      ALLOW_PRIVATE_IPS: "true"
+      DEFAULT_MAX_ATTEMPTS: "5"
+      BACKOFF_BASE_SECONDS: "5"
+      BACKOFF_MAX_SECONDS: "300"
+      HTTP_TIMEOUT_SECONDS: "10.0"
+      STALE_PENDING_SECONDS: "60"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_started
+
+  beat:
+    build: .
+    container_name: webhook_beat
+    command: celery -A app.workers.celery_app beat --loglevel=info
+    environment:
+      DATABASE_URL: postgresql+psycopg2://webhook:webhook@postgres:5432/webhooks
+      REDIS_URL: redis://redis:6379/0
+      ALLOW_PRIVATE_IPS: "true"
+      STALE_PENDING_SECONDS: "60"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  flower:
+    image: mher/flower:2.0
+    container_name: webhook_flower
+    command: celery --broker=redis://redis:6379/0 flower --port=5555
+    ports:
+      - "5555:5555"
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  mock_receiver:
+    build: ./mock_receiver
+    container_name: webhook_mock_receiver
+    ports:
+      - "9000:9000"
+
+volumes:
+  pgdata:
